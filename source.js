@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Project Files Extractor
 // @namespace    http://tampermonkey.net/
-// @version      5.0.0
+// @version      5.0.1
 // @description  Download/extract all files from a Claude project as a single ZIP - updated for the new Claude UI (Files dialog), API-first with DOM fallback
 // @author       sharmanhall
 // @match        https://claude.ai/*
@@ -15,6 +15,19 @@
 
 (function() {
     'use strict';
+
+    // ============================================================
+    // CHANGELOG v5.0.1
+    // ============================================================
+    // - Fixed "setImmediate is not defined" while building the ZIP: JSZip's
+    //   bundled polyfill is not always visible to JSZip itself.
+    // - Files that only the API's files list returns are now downloaded
+    //   (/files/<uuid>/contents); text files there used to be skipped.
+    // - A project without files says so instead of "Export failed".
+    // - The DOM fallback no longer clicks the "+" (Add files...) menu.
+    // - An unrecognized API response is an error, not an empty project.
+    // - The export button shows the full error text.
+    // ============================================================
 
     // ============================================================
     // CHANGELOG v5.0.0
@@ -47,7 +60,7 @@
     // DIALOG_CLOSE:      [role="dialog"] button[aria-label="Close"]
     // ============================================================
 
-    const VERSION = '5.0.0';
+    const VERSION = '5.0.1';
 
     const CONFIG = {
         SCROLL_WAIT_MS: 600,
@@ -209,6 +222,18 @@
         }
     }
 
+    /**
+     * JSZip calls a bare setImmediate, but its bundled polyfill installs on
+     * `self`, which a userscript sandbox may not expose as a global.
+     */
+    function ensureSetImmediate() {
+        for (const scope of [window, globalThis]) {
+            if (typeof scope.setImmediate !== 'function') {
+                scope.setImmediate = (fn, ...args) => setTimeout(fn, 0, ...args);
+            }
+        }
+    }
+
     // ============================================================
     // PAGE CONTEXT
     // ============================================================
@@ -259,7 +284,8 @@
                 if (Array.isArray(data[key])) return data[key];
             }
         }
-        return [];
+        // An unknown shape must not pass for an empty project
+        throw new Error('Unrecognized API response format');
     }
 
     async function getOrgId() {
@@ -285,11 +311,12 @@
         throw new Error(`No project named "${projectTitle}" found via API`);
     }
 
-    async function fetchBinary(url) {
+    async function fetchBinary(url, name = '') {
         const res = await fetch(url, { credentials: 'include' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
-        if (!blob.size || /text\/html|application\/json/i.test(blob.type)) {
+        const isJsonFile = /json/i.test(blob.type) && getExtension(name) === 'json';
+        if (!blob.size || (/text\/html|application\/json/i.test(blob.type) && !isJsonFile)) {
             throw new Error(`Unexpected response type "${blob.type}"`);
         }
         return blob;
@@ -299,6 +326,9 @@
         const uuid = file.file_uuid || file.uuid;
         const name = file.file_name || '';
         const urls = [];
+        if (uuid) urls.push(`/api/organizations/${orgId}/files/${uuid}/contents`);
+        // The rest are PDF/image renditions, wrong for a text file
+        if (!isBinaryName(normalizeFilename(name))) return urls;
         for (const asset of [file.document_asset, file.preview_asset]) {
             if (asset?.url) urls.push(asset.url);
         }
@@ -318,19 +348,23 @@
 
         let docs = [];
         let files = [];
+        const apiErrors = [];
         try {
             docs = asArray(await apiGet(`${base}/docs`));
         } catch (e) {
             log.warn(`docs endpoint failed: ${e.message}`);
+            apiErrors.push(`docs: ${e.message}`);
         }
         try {
             files = asArray(await apiGet(`${base}/files`));
         } catch (e) {
             log.warn(`files endpoint failed: ${e.message}`);
+            apiErrors.push(`files: ${e.message}`);
         }
 
         if (docs.length === 0 && files.length === 0) {
-            throw new Error('API returned no project files');
+            if (apiErrors.length > 0) throw new Error(apiErrors.join('; '));
+            return []; // both endpoints answered: the project has no files
         }
         log.info(`API: ${docs.length} docs, ${files.length} files`);
 
@@ -376,16 +410,19 @@
             let content = null;
             let textOnly = false;
 
-            // Binary original first for binary types
-            if (file && isBinaryName(normalizeFilename(name))) {
+            // Binary original first for binary types; also the only source for
+            // a text file that the docs endpoint did not return
+            const downloadErrors = [];
+            if (file && (isBinaryName(normalizeFilename(name)) || !text)) {
                 for (const url of binaryCandidates(orgId, file)) {
                     try {
-                        content = await fetchBinary(url);
+                        content = await fetchBinary(url, name);
                         metadata.sourceUrl = url;
                         metadata.exportMethod = 'api_binary';
                         break;
                     } catch (e) {
                         log.debug(`binary candidate failed for "${name}": ${url} (${e.message})`);
+                        downloadErrors.push(`${url.split('?')[0].split('/').pop()}: ${e.message}`);
                     }
                 }
             }
@@ -406,7 +443,7 @@
             } else {
                 metadata.status = 'unexportable';
                 metadata.exportMethod = 'unexportable';
-                metadata.error = 'No downloadable original and no extracted text returned by API';
+                metadata.error = `No extracted text returned by API; downloads tried: ${downloadErrors.join(', ') || 'none'}`;
                 log.file(name, filename, type, 'api', 'failed');
             }
 
@@ -437,7 +474,7 @@
 
         const btn = document.querySelector('button[aria-label="Show files"]') ||
             [...document.querySelectorAll('[data-project-page] button[aria-label]')]
-                .find(b => /\bfiles\b/i.test(b.getAttribute('aria-label')));
+                .find(b => /^(show|view)\b.*\bfiles\b/i.test(b.getAttribute('aria-label')));
         if (!btn) throw new Error('"Files" button not found on project page');
 
         btn.click();
@@ -699,6 +736,7 @@
 
         zip.file('_export_metadata.json', JSON.stringify(metadataJson, null, 2));
 
+        ensureSetImmediate();
         const zipBlob = await zip.generateAsync({
             type: 'blob',
             compression: 'DEFLATE',
@@ -748,8 +786,9 @@
             log.info(msg);
         };
         const resetLater = (ms) => setTimeout(() => {
-            if (button) button.textContent = '📁 Export Project Files';
+            if (button && !running) button.textContent = '📁 Export Project Files';
         }, ms);
+        if (button) button.title = '';
 
         try {
             ensureJSZip();
@@ -763,22 +802,32 @@
             const projectName = getProjectTitle();
             let results = null;
             let strategy = 'api';
+            let apiError = null;
 
             try {
                 results = await exportViaApi(projectName, updateStatus);
             } catch (e) {
+                apiError = e;
                 log.warn(`API export unavailable (${e.message}) - falling back to DOM scraping`);
             }
 
-            if (!results || results.length === 0 || results.every(r => r.content === null)) {
+            // An empty list from a working API is final; only fall back on an
+            // API error or when no file had downloadable content.
+            if (apiError || (results.length > 0 && results.every(r => r.content === null))) {
                 strategy = 'dom';
-                results = await exportViaDom(updateStatus);
+                try {
+                    results = await exportViaDom(updateStatus);
+                } catch (e) {
+                    const apiReason = apiError ? apiError.message :
+                        `${results.length} files listed, none downloadable. First: ${results[0].metadata.error}`;
+                    throw new Error(`API: ${apiReason} | page: ${e.message}`);
+                }
             }
 
             if (!results || results.length === 0) {
-                updateStatus('No files found!');
-                log.error('No files found in project');
-                resetLater(3000);
+                updateStatus('No files in this project');
+                log.warn('No files found in project');
+                resetLater(5000);
                 return;
             }
 
@@ -787,8 +836,9 @@
             resetLater(5000);
         } catch (error) {
             log.error('Export failed:', error);
-            updateStatus('❌ Export failed');
-            resetLater(3000);
+            updateStatus(`❌ Export failed: ${error.message}`);
+            if (button) button.title = error.message; // full text on hover
+            resetLater(15000);
         } finally {
             running = false;
         }
@@ -822,9 +872,7 @@
             transition: all 0.3s ease;
             min-width: 200px;
             max-width: 360px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+            overflow-wrap: anywhere;
             text-align: center;
         `;
 
